@@ -461,13 +461,16 @@ class BrowserManager:
     """Manages a Chromium instance with multiple tabs.
 
     Environment variables:
-        HEADED=1              — show the browser window on the desktop
-        CDP_PORT=9222         — expose Chrome DevTools Protocol on this port;
-                                connect from any browser to see/interact live
-        SLOW_MO=300           — delay (ms) between Playwright actions
-        OPENEYES_WEB_FAST=1   — skip human-mimicking delays
-        OPENEYES_WEB_MAX_TABS — maximum tabs kept per session (default 20,
-                                0 disables; pinned tabs may exceed the limit)
+        HEADED=1                    — show the browser window on the desktop
+        CDP_PORT=9222               — expose Chrome DevTools Protocol on this port;
+                                      connect from any browser to see/interact live
+        SLOW_MO=300                 — delay (ms) between Playwright actions
+        OPENEYES_WEB_FAST=1          — skip human-mimicking delays
+        OPENEYES_WEB_MAX_TABS        — maximum tabs kept per session (default 20,
+                                      0 disables; pinned tabs may exceed the limit)
+        OPENEYES_WEB_CHROME_PATH     — explicit Chrome/Chromium executable
+        OPENEYES_WEB_USER_DATA_ROOT  — persistent browser profile root
+        OPENEYES_WEB_HEADLESS=1      — force headless CDP Chrome
     """
 
     def __init__(self, viewport_width: int = 1280, viewport_height: int = 900,
@@ -499,6 +502,57 @@ class BrowserManager:
         # request and console line serialized to Python even when nobody reads it.
         self.devtools = DevToolsRecorder()
         self._dt_listeners: dict[int, list[tuple[str, object]]] = {}  # id(page) -> [(event, fn)]
+
+    def _chrome_executable(self) -> str:
+        """Prefer a normal installed Chrome when available.
+
+        Playwright's bundled Chromium is convenient, but several sites apply
+        stricter bot checks to automation-looking browser builds. Using the
+        user's regular Chrome binary plus a persistent OpenEyes profile gives
+        a more normal, durable browser session without attempting to bypass
+        site protections.
+        """
+        explicit = os.environ.get("OPENEYES_WEB_CHROME_PATH")
+        if explicit and os.path.exists(os.path.expanduser(explicit)):
+            return os.path.expanduser(explicit)
+
+        candidates: list[str] = []
+        if sys.platform == "darwin":
+            candidates.extend([
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "/Applications/Chromium.app/Contents/MacOS/Chromium",
+                "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            ])
+        elif sys.platform.startswith("linux"):
+            for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge"):
+                path = shutil.which(name)
+                if path:
+                    candidates.append(path)
+
+        for candidate in candidates:
+            if os.path.exists(candidate):
+                return candidate
+
+        import glob
+        bundled = sorted(
+            glob.glob(os.path.expanduser("~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome")),
+            reverse=True,
+        )
+        return bundled[0] if bundled else self._pw.chromium.executable_path
+
+    def _profile_dir(self, port: int) -> str:
+        root = os.environ.get("OPENEYES_WEB_USER_DATA_ROOT") or os.path.expanduser("~/.openeyes/web/chrome-profiles")
+        return os.path.join(os.path.expanduser(root), str(port))
+
+    def _should_run_headless(self, use_xvfb: str | None) -> bool:
+        forced = os.environ.get("OPENEYES_WEB_HEADLESS")
+        if forced is not None:
+            return forced.strip().lower() in {"1", "true", "yes", "on"}
+        # On macOS a normal headed Chrome can run without Xvfb. On Linux,
+        # prefer Xvfb when present; fall back to headless only if no display.
+        if sys.platform == "darwin":
+            return False
+        return not bool(use_xvfb)
 
     async def _ensure_browser(self) -> Page:
         async with self._ensure_lock:
@@ -550,16 +604,12 @@ class BrowserManager:
 
             if not chrome_running:
                 # Launch new Chrome with CDP port
-                import glob
-                candidates = sorted(
-                    glob.glob(os.path.expanduser("~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome")),
-                    reverse=True,
-                )
-                chrome_path = candidates[0] if candidates else self._pw.chromium.executable_path
+                chrome_path = self._chrome_executable()
                 # Per-port user-data-dir keeps sessions' cookies/storage isolated
-                # and lets multiple Chrome instances coexist (Chrome refuses to
-                # launch a second instance sharing a profile directory).
-                user_data_dir = f"/tmp/openeyes-web-chrome-{port}"
+                # and lets multiple Chrome instances coexist. Keep it under
+                # ~/.openeyes by default so user-solved verification cookies and
+                # logged-in state survive server restarts/reboots.
+                user_data_dir = self._profile_dir(port)
                 os.makedirs(user_data_dir, exist_ok=True)
                 chrome_args = [
                     chrome_path,
@@ -582,14 +632,13 @@ class BrowserManager:
                     # flag-bisection 2026-08-11).
                     "--password-store=basic",
                     f"--window-size={self._vw},{self._vh}",
-                    "--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                 ]
                 chrome_args.append("about:blank")
 
                 env = os.environ.copy()
                 use_xvfb = shutil.which("Xvfb")
 
-                if use_xvfb:
+                if use_xvfb and not self._should_run_headless(use_xvfb):
                     self._xvfb_display = ":99"
                     # Xvfb is shared across all sessions — only launch if not already running.
                     # (X lock file is the standard way to detect a running display.)
@@ -606,7 +655,7 @@ class BrowserManager:
                     else:
                         print(f"[openeyes-web] Reusing Xvfb on {self._xvfb_display}", file=sys.stderr)
                     env["DISPLAY"] = self._xvfb_display
-                else:
+                elif self._should_run_headless(use_xvfb):
                     chrome_args.insert(1, "--headless=new")
                     print("[openeyes-web] No Xvfb — using --headless=new for CDP", file=sys.stderr)
 
@@ -665,7 +714,6 @@ class BrowserManager:
             )
             self._context = await self._browser.new_context(
                 viewport={"width": self._vw, "height": self._vh},
-                user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             )
             page = await self._context.new_page()
             self._pages = [page]
@@ -1109,6 +1157,39 @@ class BrowserManager:
         innerText for app-like pages (product grids, dashboards)."""
         page = await self._ensure_browser()
         return await page.evaluate(_GET_TEXT_JS)
+
+    async def human_verification_info(self) -> dict:
+        """Detect common human-verification interstitials.
+
+        This does not solve or bypass a challenge. It lets the agent surface a
+        clear handoff: the user can complete the site's verification in the
+        live dashboard, and OpenEyes will keep the resulting cookies in its
+        persistent profile.
+        """
+        page = await self._ensure_browser()
+        try:
+            title = await page.title()
+            url = page.url
+            text = await page.evaluate("document.body ? document.body.innerText.slice(0, 3000) : ''")
+        except Exception:
+            return {"detected": False}
+
+        haystack = "\n".join([url, title, text]).lower()
+        markers = [
+            "verify you are human",
+            "verifierar att du är en riktig person",
+            "klicka i rutan nedan",
+            "cloudflare",
+            "turnstile",
+            "/clearance",
+        ]
+        matched = [m for m in markers if m in haystack]
+        return {
+            "detected": bool(matched),
+            "url": url,
+            "title": title,
+            "markers": matched,
+        }
 
     async def click_at_point(self, x: int, y: int) -> dict:
         """Click near (x, y) with snap-to-interactive-element.

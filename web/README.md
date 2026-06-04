@@ -183,6 +183,9 @@ Works with any MCP-compatible agent. The 20 tools appear automatically after con
 | `OPENEYES_WEB_CDP_PORT` | `9222` | Starting port for automatic Chrome port allocation; occupied/reserved ports are skipped. |
 | `OPENEYES_WEB_SESSION` | automatic | Optional persistent identity. Without it, each stdio MCP process gets a unique browser, including agents in the same worktree. Never set one global value for all agents. An OS ownership lock rejects a second MCP process using the same explicit identity. The legacy global `pi-openeyes` value is ignored so cached Pi configurations also reconnect safely. |
 | `OPENEYES_WEB_MODEL` | `unknown` | Model name for cost tracking. Also settable via `set_model()` tool. |
+| `OPENEYES_WEB_CHROME_PATH` | auto-detect | Explicit Chrome/Chromium executable to launch for CDP sessions. |
+| `OPENEYES_WEB_USER_DATA_ROOT` | `~/.openeyes/web/chrome-profiles` | Persistent per-port browser profiles so cookies, logins, and user-completed verifications survive restarts. |
+| `OPENEYES_WEB_HEADLESS` | macOS: `0`, Linux without Xvfb: `1` | Force headless/headed CDP Chrome. Set `0` to prefer a visible/native browser where available. |
 | `FASTMCP_PORT` | `6090` | Port for SSE/HTTP transport (non-stdio mode). |
 
 ## Tools
